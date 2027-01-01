@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>پنل تونل</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+  <section id="login" class="card narrow" hidden>
+    <h1>ورود به پنل</h1>
+    <form id="login-form">
+      <label>رمز پنل <input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary">ورود</button>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <header>
+      <h1>پنل تونل</h1>
+      <button id="logout">خروج</button>
+    </header>
+
+    <section class="card">
+      <h2>وضعیت</h2>
+      <dl>
+        <div><dt>سرویس سرور ایران</dt><dd id="st-service"></dd></div>
+        <div><dt>ورودی کاربران</dt><dd id="st-entry" dir="ltr"></dd></div>
+        <div><dt>سرور خارج</dt><dd id="st-exit" dir="ltr"></dd></div>
+      </dl>
+      <button id="probe">تست عبور ترافیک</button>
+      <output id="probe-result"></output>
+    </section>
+
+    <section class="card">
+      <h2>اتصال به سرور خارج</h2>
+      <form id="exit-form">
+        <div class="grid">
+          <label>IP یا دامنهٔ سرور خارج <input name="host" dir="ltr" required></label>
+          <label>پورت SSH <input name="ssh_port" dir="ltr" inputmode="numeric" value="22" required></label>
+          <label>کاربر SSH <input name="ssh_user" dir="ltr" value="root" required></label>
+          <label>رمز SSH <input name="password" dir="ltr" type="password" autocomplete="off"></label>
+        </div>
+        <details>
+          <summary>ورود با کلید خصوصی به‌جای رمز</summary>
+          <label>کلید خصوصی (بدون عبارت عبور)
+            <textarea name="key" dir="ltr" rows="5" spellcheck="false" autocomplete="off"></textarea></label>
+        </details>
+        <div class="grid">
+          <label>IP عمومی سرور ایران <input name="iran_host" dir="ltr"></label>
+          <label>پورت ورودی کاربران <input name="port" dir="ltr" inputmode="numeric" value="443"></label>
+          <label>دامنهٔ Reality <input name="sni" dir="ltr" placeholder="www.example.ir"></label>
+          <label>نسخهٔ Xray <input name="xray" dir="ltr"></label>
+        </div>
+        <p class="hint">دامنهٔ Reality باید سایتی با TLS 1.3 باشد که از سرور ایران باز شود و با شبکهٔ همان سرور جور دربیاید. رمز و کلید SSH ذخیره نمی‌شوند.</p>
+        <div id="confirm" class="notice" hidden>
+          <strong>اثر انگشت سرور خارج</strong>
+          <pre id="prints" dir="ltr"></pre>
+          <p>این را با خروجی <code dir="ltr">ssh-keygen -lf</code> یا پنل شرکت سرور مقایسه کن. اگر یکی نیست، ادامه نده.</p>
+          <div class="row">
+            <button type="button" id="deploy" class="primary">درست است، نصب کن</button>
+            <button type="button" id="remove" class="danger">درست است، تونل را حذف کن</button>
+          </div>
+        </div>
+        <button id="scan" class="primary">بررسی سرور خارج</button>
+      </form>
+      <div id="job" hidden>
+        <ol id="job-log"></ol>
+        <p id="job-state" role="status"></p>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>کاربران</h2>
+      <ul id="clients"></ul>
+      <form id="client-form" class="row">
+        <label>نام کاربر جدید <input name="name" dir="ltr" required maxlength="32"></label>
+        <button>افزودن</button>
+      </form>
+      <p class="hint">افزودن یا حذف کاربر، سرویس همین تونل را دوباره راه می‌اندازد و اتصال‌ها چند ثانیه قطع می‌شوند.</p>
+    </section>
+  </div>
+  <p id="error" class="error" role="alert" hidden></p>
+</main>
+</body>
+</html>
