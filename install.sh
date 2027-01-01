@@ -63,10 +63,13 @@ sleep 1
 systemctl is-active --quiet xtunnel-panel.service \
   || die "the panel did not start. See: journalctl -u xtunnel-panel -n 20"
 
+ADDRESS=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
+case "$ADDRESS" in ''|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) ADDRESS=IRAN_SERVER_IP ;; esac
+
 echo
 echo "Panel installed. It listens on 127.0.0.1:$PORT only."
 echo "On your own computer run:"
-echo "  ssh -N -L $PORT:127.0.0.1:$PORT root@IRAN_SERVER_IP"
+echo "  ssh -N -L $PORT:127.0.0.1:$PORT root@$ADDRESS"
 echo "then open http://127.0.0.1:$PORT"
 if [ -n "$NEW_PASSWORD" ]; then
   echo "Panel password (shown once): $NEW_PASSWORD"

@@ -23,6 +23,10 @@ jobs:
           sudo install -d -m 700 /root/.ssh
           sudo tee -a /root/.ssh/authorized_keys < "$RUNNER_TEMP/key.pub" > /dev/null
           sudo systemctl start ssh
+      - name: One-line installer
+        run: |
+          sudo env XTUNNEL_REF="$GITHUB_SHA" sh < get.sh | sed 's/^Panel password.*/Panel password: hidden/'
+          systemctl is-active xtunnel-panel
       - name: Deploy and load test with real Xray
         run: |
           ulimit -n 65536 || true
