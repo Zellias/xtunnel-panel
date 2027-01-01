@@ -67,6 +67,149 @@ class CoreTests(unittest.TestCase):
         self.assertNotIn("PRIV", link)
 
 
+# A throwaway self-signed style payload: only its DER bytes matter for the pin.
+CERT = {"certificate": ["-----BEGIN CERTIFICATE-----", "AAEC", "-----END CERTIFICATE-----"],
+        "key": ["KEY"]}
+
+
+def game_tunnel():
+    tunnel = sample_tunnel()
+    tunnel["game"] = core.new_game(443, "198.51.100.5", 8443, CERT, CERT, 40001)
+    return tunnel
+
+
+class GameTests(unittest.TestCase):
+    def test_both_legs_agree(self):
+        tunnel = game_tunnel()
+        iran, out = core.iran_config(tunnel, [core.new_client("ali")]), core.exit_config(tunnel)
+        dial = next(o for o in iran["outbounds"] if o["tag"] == "game-out")
+        listen = out["inbounds"][0]
+        self.assertEqual(dial["settings"]["port"], listen["port"])
+        self.assertEqual(dial["streamSettings"]["hysteriaSettings"]["auth"],
+                         listen["settings"]["clients"][0]["auth"])
+        self.assertEqual(dial["streamSettings"]["finalmask"],
+                         listen["streamSettings"]["finalmask"])
+        self.assertEqual(dial["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+                         core.cert_pin(CERT["certificate"]))
+
+    def test_disabled_game_adds_nothing(self):
+        self.assertEqual(core.exit_config(sample_tunnel())["inbounds"], [])
+        self.assertEqual(core.game_link(sample_tunnel(), core.new_client("ali")), "")
+
+    def test_link_is_pinned(self):
+        link = core.game_link(game_tunnel(), core.new_client("ali"))
+        self.assertTrue(link.startswith("hysteria2://"))
+        self.assertIn("pinSHA256=" + core.cert_pin(CERT["certificate"]), link)
+
+
+class CustomerTests(unittest.TestCase):
+    def test_limits(self):
+        client = core.new_client("ali", "30", "1.5")
+        self.assertEqual(client["quota"], 1536 * 1024 ** 2)
+        self.assertEqual(core.client_status(client), "active")
+        self.assertEqual(core.client_status(client, client["expires"]), "expired")
+        client["used"] = client["quota"]
+        self.assertEqual(core.client_status(client), "quota")
+        for bad in ("0", "-1", "x", "99999", "1.5"):
+            with self.assertRaises(UserError):
+                core.check_days(bad)
+        for bad in ("0", "-1", "nan", "1e9"):
+            with self.assertRaises(UserError):
+                core.check_quota(bad)
+
+    def test_usage_parsing(self):
+        stats = {"stat": [
+            {"name": "user>>>user-ali>>>traffic>>>uplink", "value": "5"},
+            {"name": "user>>>user-ali>>>traffic>>>downlink", "value": 7},
+            {"name": "user>>>user-sara>>>traffic>>>uplink"},
+            {"name": "user>>>link-0>>>traffic>>>uplink", "value": 9}]}
+        self.assertEqual(core.parse_usage(stats), {"ali": 12, "sara": 0})
+        self.assertEqual(core.parse_usage({}), {})
+
+
+class FakeXray(Manager):
+    """Records what would be sent to the running Xray."""
+    def __init__(self, folder):
+        super().__init__(folder, folder, folder)
+        self.state.update(tunnel=game_tunnel(), applied=[])
+        self.calls, self.restarts, self.stats, self.broken = [], 0, {}, False
+
+    def service_active(self):
+        return True
+
+    def write_config(self, tunnel, clients):
+        return True
+
+    def apply_local(self, tunnel, clients):
+        self.restarts += 1
+
+    def api(self, command, *args):
+        self.calls.append((command,) + args)
+        if self.broken:
+            return ""
+        if command == "statsquery":
+            stats, self.stats = self.stats, {}
+            return json.dumps(stats)
+        if command == "rmu":
+            return "Removed %d user(s) in total." % (len(args) - 1)
+        with open(args[0], encoding="utf-8") as handle:
+            inbounds = json.load(handle)["inbounds"]
+        return "Added %d user(s) in total." % sum(
+            len(i["settings"]["clients"]) for i in inbounds)
+
+
+class SyncTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.manager = FakeXray(self.dir)
+
+    def use(self, name, count):
+        self.manager.stats = {"stat": [
+            {"name": "user>>>user-%s>>>traffic>>>downlink" % name, "value": count}]}
+
+    def test_quota_cuts_only_that_customer_without_restart(self):
+        self.manager.add_client("ali", "", "1")
+        self.manager.add_client("sara")
+        self.use("ali", core.GB)
+        self.manager.tick()
+        self.assertEqual(self.manager.state["applied"], ["sara"])
+        removed = [c for c in self.manager.calls if c[0] == "rmu"]
+        self.assertEqual(removed, [("rmu", "-tag=entry", "user-ali"),
+                                   ("rmu", "-tag=game", "user-ali")])
+        self.assertEqual(self.manager.restarts, 0)
+        self.manager.update_client({"name": "ali", "quota_gb": "2"})
+        self.assertEqual(self.manager.state["applied"], ["ali", "sara"])
+        self.assertNotIn("add-users.json", os.listdir(self.dir))
+
+    def test_falls_back_to_restart(self):
+        self.manager.broken = True
+        self.manager.add_client("ali")
+        self.assertEqual(self.manager.restarts, 1)
+        self.assertEqual(self.manager.state["applied"], ["ali"])
+
+    def test_pause_and_keep_expiry(self):
+        self.manager.add_client("ali", "30")
+        before = dict(self.manager.state["clients"][0])
+        self.manager.update_client({"name": "ali", "enabled": False})
+        after = self.manager.state["clients"][0]
+        self.assertEqual(self.manager.state["applied"], [])
+        self.assertEqual((after["expires"], after["id"]), (before["expires"], before["id"]))
+
+    def test_names_differ_only_by_case(self):
+        self.manager.add_client("ali")
+        with self.assertRaises(UserError):
+            self.manager.add_client("Ali")
+
+    def test_old_state_is_upgraded(self):
+        with open(os.path.join(self.dir, "state.json"), "w") as handle:
+            json.dump({"tunnel": None, "exit": None,
+                       "clients": [{"name": "old", "id": "ID"}]}, handle)
+        client = Manager(self.dir).state["clients"][0]
+        self.assertEqual(client["id"], "ID")
+        self.assertEqual(core.client_status(client), "active")
+
+
 class RemoteTests(unittest.TestCase):
     def test_scripts_are_valid_shell(self):
         shell = os.environ.get("TEST_SH") or shutil.which("sh")

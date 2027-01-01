@@ -139,9 +139,12 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/remove":
                 manager.start_remove(form)
             elif self.path == "/api/probe":
-                result["ms"] = manager.probe()
+                result["ms"] = manager.probe("game" if form.get("game") else "main")
             elif self.path == "/api/clients/add":
-                manager.add_client(form.get("name"))
+                manager.add_client(
+                    form.get("name"), form.get("days"), form.get("quota_gb"))
+            elif self.path == "/api/clients/update":
+                manager.update_client(form)
             elif self.path == "/api/clients/remove":
                 manager.remove_client(str(form.get("name", "")))
             else:
@@ -173,6 +176,7 @@ def main():
     if not os.path.exists(auth.path):
         sys.exit("Set a password first: python3 -m xtunnel set-password")
     Handler.manager, Handler.auth = Manager(options.data), auth
+    Handler.manager.watch()
     print("xtunnel panel on http://127.0.0.1:%d" % options.port, flush=True)
     ThreadingHTTPServer(("127.0.0.1", options.port), Handler).serve_forever()
 

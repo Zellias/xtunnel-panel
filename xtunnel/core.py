@@ -1,7 +1,10 @@
 """Pure logic: input validation and Xray config generation. No I/O here."""
+import hashlib
 import ipaddress
 import re
 import secrets
+import ssl
+import time
 import uuid
 from urllib.parse import quote, urlencode
 
@@ -14,6 +17,9 @@ ASSETS = {
     "aarch64": "Xray-linux-arm64-v8a.zip",
     "arm64": "Xray-linux-arm64-v8a.zip",
 }
+
+GB = 1024 ** 3
+API_SOCKET = "/run/xtunnel/api.sock"
 
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _DOMAIN = re.compile(r"(?:%s\.)+[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]" % _LABEL)
@@ -88,8 +94,86 @@ def parse_x25519(text):
     return private.group(1), public.group(1)
 
 
-def new_client(name):
-    return {"name": check_client_name(name), "id": str(uuid.uuid4())}
+def check_days(value):
+    """Days of service; empty means no expiry."""
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return 0
+    if not re.fullmatch(r"[0-9]{1,4}", text) or not 1 <= int(text) <= 3650:
+        raise UserError("مدت اعتبار باید عددی بین ۱ تا ۳۶۵۰ روز باشد، یا خالی برای نامحدود.")
+    return int(text)
+
+
+def check_quota(value):
+    """Quota in GB, returned in bytes; empty means unlimited."""
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return 0
+    if not re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,2})?", text) or float(text) <= 0:
+        raise UserError("سقف حجم باید عددی مثبت به گیگابایت باشد، یا خالی برای نامحدود.")
+    return int(float(text) * GB)
+
+
+def new_client(name, days="", quota_gb=""):
+    days = check_days(days)
+    return upgrade_client({
+        "name": check_client_name(name),
+        "id": str(uuid.uuid4()),
+        "quota": check_quota(quota_gb),
+        "expires": int(time.time()) + days * 86400 if days else 0,
+    })
+
+
+def upgrade_client(client):
+    """Fill in fields missing from clients saved by the first version."""
+    defaults = {"auth": secrets.token_hex(16), "enabled": True,
+                "quota": 0, "used": 0, "expires": 0}
+    return dict(defaults, **client)
+
+
+def client_status(client, now=None):
+    now = time.time() if now is None else now
+    if not client["enabled"]:
+        return "disabled"
+    if client["expires"] and client["expires"] <= now:
+        return "expired"
+    if client["quota"] and client["used"] >= client["quota"]:
+        return "quota"
+    return "active"
+
+
+def active_clients(clients, now=None):
+    return [c for c in clients if client_status(c, now) == "active"]
+
+
+def parse_usage(stats):
+    """Turn `xray api statsquery` JSON into {client name: bytes}."""
+    usage = {}
+    for item in stats.get("stat") or []:
+        match = re.fullmatch(r"user>>>user-(.+)>>>traffic>>>(?:uplink|downlink)",
+                             str(item.get("name", "")))
+        if match:
+            usage[match.group(1)] = usage.get(match.group(1), 0) + int(item.get("value") or 0)
+    return usage
+
+
+def cert_pin(certificate_lines):
+    pem = "\n".join(certificate_lines) + "\n"
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
+
+def new_game(port, exit_host, exit_port, entry_cert, exit_cert, probe_port):
+    """The UDP path: user -> Iran -> foreign server, Hysteria2 on both legs."""
+    return {
+        "port": port,
+        "exit_host": exit_host,
+        "exit_port": exit_port,
+        "entry_cert": entry_cert,
+        "exit_cert": exit_cert,
+        "exit_auth": secrets.token_hex(24),
+        "obfs": secrets.token_hex(16),
+        "probe_port": probe_port,
+    }
 
 
 def new_tunnel(iran_host, port, sni, private, public, probe_port, links=2):
@@ -109,18 +193,28 @@ def new_tunnel(iran_host, port, sni, private, public, probe_port, links=2):
     }
 
 
-def iran_config(tunnel, clients):
-    """Public side: accepts users and the reverse links coming from abroad."""
-    accounts = [
-        {"id": link, "flow": FLOW, "email": "link-%d" % i, "reverse": {"tag": "reverse-out"}}
-        for i, link in enumerate(tunnel["links"])
-    ] + [
+def _hysteria_stream(tls, auth="", obfs=""):
+    settings = {"version": 2}
+    if auth:
+        settings["auth"] = auth
+    mask = {"quicParams": {"congestion": "bbr"}}
+    if obfs:
+        mask["udp"] = [{"type": "salamander", "settings": {"password": obfs}}]
+    return {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": dict(tls, alpn=["h3"]),
+        "hysteriaSettings": settings,
+        "finalmask": mask,
+    }
+
+
+def user_inbounds(tunnel, clients, accounts=()):
+    """The public inbounds; `accounts` are extra VLESS accounts (reverse links)."""
+    accounts = list(accounts) + [
         {"id": c["id"], "flow": FLOW, "email": "user-" + c["name"]} for c in clients
     ]
-    probe = tunnel["probe"]
-    return {
-        "log": {"loglevel": "warning", "access": "none"},
-        "inbounds": [
+    inbounds = [
             {
                 "tag": "entry",
                 "listen": "0.0.0.0",
@@ -137,21 +231,72 @@ def iran_config(tunnel, clients):
                     },
                 },
             },
-            {
-                "tag": "probe",
-                "listen": "127.0.0.1",
-                "port": probe["port"],
-                "protocol": "http",
-                "settings": {"accounts": [{"user": probe["user"], "pass": probe["pass"]}]},
+    ]
+    game = tunnel.get("game")
+    if game:
+        inbounds.append({
+            "tag": "game",
+            "listen": "0.0.0.0",
+            "port": game["port"],
+            "protocol": "hysteria",
+            "settings": {
+                "version": 2,
+                "clients": [{"auth": c["auth"], "email": "user-" + c["name"]} for c in clients],
             },
-        ],
-        # First outbound is the default, so unmatched traffic is dropped.
-        "outbounds": [{"tag": "block", "protocol": "blackhole"}],
-        "routing": {
-            "rules": [
-                {"type": "field", "inboundTag": ["entry", "probe"], "outboundTag": "reverse-out"}
-            ]
-        },
+            "streamSettings": _hysteria_stream({"certificates": [game["entry_cert"]]}),
+        })
+    return inbounds
+
+
+def iran_config(tunnel, clients):
+    """Public side: accepts users and the reverse links coming from abroad."""
+    links = [
+        {"id": link, "flow": FLOW, "email": "link-%d" % i, "reverse": {"tag": "reverse-out"}}
+        for i, link in enumerate(tunnel["links"])
+    ]
+    inbounds = user_inbounds(tunnel, clients, links)
+    # First outbound is the default, so unmatched traffic is dropped.
+    outbounds = [{"tag": "block", "protocol": "blackhole"}]
+    rules = [{"type": "field", "inboundTag": ["entry", "probe"], "outboundTag": "reverse-out"}]
+
+    def add_probe(tag, port):
+        probe = tunnel["probe"]
+        inbounds.append({
+            "tag": tag,
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "http",
+            "settings": {"accounts": [{"user": probe["user"], "pass": probe["pass"]}]},
+        })
+
+    add_probe("probe", tunnel["probe"]["port"])
+    game = tunnel.get("game")
+    if game:
+        # A random account nobody holds, so the user list is never empty.
+        inbounds[1]["settings"]["clients"].append(
+            {"auth": secrets.token_hex(24), "email": "nobody"})
+        add_probe("probe-game", game["probe_port"])
+        outbounds.append({
+            "tag": "game-out",
+            "protocol": "hysteria",
+            "settings": {"version": 2, "address": game["exit_host"], "port": game["exit_port"]},
+            "streamSettings": _hysteria_stream(
+                {"serverName": tunnel["sni"],
+                 "pinnedPeerCertSha256": cert_pin(game["exit_cert"]["certificate"])},
+                game["exit_auth"], game["obfs"]),
+        })
+        rules.append(
+            {"type": "field", "inboundTag": ["game", "probe-game"], "outboundTag": "game-out"})
+    return {
+        "log": {"loglevel": "warning", "access": "none"},
+        "stats": {},
+        "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}}},
+        # A socket inside a 0700 directory: other local users cannot reach the API.
+        "api": {"tag": "api", "listen": API_SOCKET,
+                "services": ["HandlerService", "StatsService"]},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {"rules": rules},
     }
 
 
@@ -194,15 +339,30 @@ def exit_config(tunnel):
                 },
             }
         )
-    return {
+    config = {
         "log": {"loglevel": "warning", "access": "none"},
+        "inbounds": [],
         "outbounds": outbounds,
         "routing": {
             "rules": [
-                {"type": "field", "inboundTag": ["reverse-in"], "outboundTag": "internet"}
+                {"type": "field", "inboundTag": ["reverse-in", "game-in"],
+                 "outboundTag": "internet"}
             ]
         },
     }
+    game = tunnel.get("game")
+    if game:
+        config["inbounds"].append({
+            "tag": "game-in",
+            "listen": "0.0.0.0",
+            "port": game["exit_port"],
+            "protocol": "hysteria",
+            "settings": {"version": 2,
+                         "clients": [{"auth": game["exit_auth"], "email": "iran"}]},
+            "streamSettings": _hysteria_stream(
+                {"certificates": [game["exit_cert"]]}, obfs=game["obfs"]),
+        })
+    return config
 
 
 def client_link(tunnel, client):
@@ -226,7 +386,23 @@ def client_link(tunnel, client):
         client["id"], host, tunnel["port"], query, quote(client["name"]))
 
 
-def unit_file(description, directory):
+def game_link(tunnel, client):
+    """Hysteria2 share link. `insecure` only skips the CA check; the pin replaces it."""
+    game = tunnel.get("game")
+    if not game:
+        return ""
+    query = urlencode({
+        "sni": tunnel["sni"],
+        "alpn": "h3",
+        "insecure": "1",
+        "pinSHA256": cert_pin(game["entry_cert"]["certificate"]),
+    })
+    return "hysteria2://%s@%s:%d/?%s#%s" % (
+        client["auth"], tunnel["iran_host"], game["port"], query,
+        quote(client["name"] + "-game"))
+
+
+def unit_file(description, directory, runtime=""):
     return """# managed-by-xtunnel
 [Unit]
 Description=%s
@@ -247,7 +423,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-
+%s
 [Install]
 WantedBy=multi-user.target
-""" % (description, directory, directory, directory)
+""" % (
+        description, directory, directory, directory,
+        "RuntimeDirectory=%s\nRuntimeDirectoryMode=0700\n" % runtime if runtime else "")

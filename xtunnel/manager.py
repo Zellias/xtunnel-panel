@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -16,6 +17,7 @@ from . import core, remote
 from .core import UserError
 
 UNIT = "xtunnel-xray.service"
+API = "--server=unix://" + core.API_SOCKET
 
 
 class Manager:
@@ -30,6 +32,9 @@ class Manager:
         if os.path.exists(self.state_file):
             with open(self.state_file, encoding="utf-8") as handle:
                 self.state = json.load(handle)
+        self.state["clients"] = [core.upgrade_client(c) for c in self.state["clients"]]
+        # Names present in the running Xray; None means unknown.
+        self.state.setdefault("applied", None)
 
     # ---- state -------------------------------------------------------------
     def save(self):
@@ -50,9 +55,15 @@ class Manager:
                 "job": dict(self.job, log=list(self.job["log"])),
                 "exit": self.state["exit"],
                 "tunnel": tunnel and {k: tunnel[k] for k in ("iran_host", "port", "sni")},
+                "game": tunnel and tunnel.get("game") and {
+                    k: tunnel["game"][k] for k in ("port", "exit_port")},
                 "service": self.service_active() if tunnel else False,
                 "clients": [
-                    {"name": c["name"], "link": core.client_link(tunnel, c) if tunnel else ""}
+                    {"name": c["name"], "enabled": c["enabled"], "used": c["used"],
+                     "quota": c["quota"], "expires": c["expires"],
+                     "status": core.client_status(c),
+                     "link": core.client_link(tunnel, c) if tunnel else "",
+                     "game_link": core.game_link(tunnel, c) if tunnel else ""}
                     for c in self.state["clients"]],
             }
 
@@ -76,23 +87,25 @@ class Manager:
                     raise UserError("سرویس %s مال این پنل نیست؛ دست نزدم." % UNIT)
         return path
 
-    def check_port_free(self, port):
-        current = self.state["tunnel"]
-        if current and current["port"] == port and self.service_active():
+    def check_port_free(self, port, kind=socket.SOCK_STREAM):
+        tunnel = self.state["tunnel"] or {}
+        current = tunnel if kind == socket.SOCK_STREAM else tunnel.get("game") or {}
+        if current.get("port") == port and self.service_active():
             return
         for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
             try:
-                probe = socket.socket(family, socket.SOCK_STREAM)
+                probe = socket.socket(family, kind)
             except OSError:
                 continue
             with probe:
-                if os.name == "posix":
+                if os.name == "posix" and kind == socket.SOCK_STREAM:
                     probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if family == socket.AF_INET6:
                     probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 try:
                     probe.bind((address, port))
-                    probe.listen(1)
+                    if kind == socket.SOCK_STREAM:
+                        probe.listen(1)
                 except OSError as error:
                     if family == socket.AF_INET6 and error.errno in (97, 99):
                         continue  # IPv6 is disabled on this host
@@ -112,12 +125,11 @@ class Manager:
             raise UserError(
                 "دامنهٔ Reality از سرور ایران با TLS 1.3 و گواهی معتبر باز نشد؛ دامنهٔ دیگری بده.")
 
-    def apply_local(self, tunnel, clients):
-        """Validate first, then swap the config; restore the old one on failure."""
+    def write_config(self, tunnel, clients):
+        """Validate with Xray, then swap the file. Returns True if an old one existed."""
         binary = os.path.join(self.app, "xray")
         target = os.path.join(self.app, "config.json")
         fresh, previous = target + ".new.json", target + ".prev"
-        unit_path = self.check_unit_is_ours()
         fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(core.iran_config(tunnel, clients), handle, indent=1)
@@ -133,8 +145,17 @@ class Manager:
             shutil.copy2(target, previous)
             shutil.chown(previous, "root", "xtunnel")
         os.replace(fresh, target)
+        return had_old
+
+    def apply_local(self, tunnel, clients):
+        """Install the config and restart; restore the old config on failure."""
+        target = os.path.join(self.app, "config.json")
+        previous = target + ".prev"
+        unit_path = self.check_unit_is_ours()
+        self.collect_usage()  # a restart zeroes Xray's counters
+        had_old = self.write_config(tunnel, clients)
         with open(unit_path, "w", encoding="utf-8") as handle:
-            handle.write(core.unit_file("XTunnel entry (Iran side)", self.app))
+            handle.write(core.unit_file("XTunnel entry (Iran side)", self.app, "xtunnel"))
         self.run("systemctl", "daemon-reload")
         self.run("systemctl", "enable", UNIT)
         self.run("systemctl", "restart", UNIT)
@@ -148,14 +169,105 @@ class Manager:
                 self.run("systemctl", "disable", "--now", UNIT)
             raise UserError("سرویس ایران اجرا نشد.\n" + log.stdout.decode("utf-8", "replace"))
 
-    def probe(self):
+    # ---- running Xray ------------------------------------------------------
+    def api(self, command, *args):
+        """Call the running Xray; returns its output, or "" if it did not answer."""
+        try:
+            result = subprocess.run(
+                [os.path.join(self.app, "xray"), "api", command, API, *args],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return result.stdout.decode("utf-8", "replace") if result.returncode == 0 else ""
+
+    def collect_usage(self):
+        """Move Xray's traffic counters into the saved per-client totals."""
+        if not self.state["tunnel"]:
+            return
+        output = self.api("statsquery", "-pattern=user>>>user-", "-reset=true")
+        try:
+            usage = core.parse_usage(json.loads(output or "{}"))
+        except (ValueError, TypeError, AttributeError):
+            return
+        if not any(usage.values()):
+            return
+        for client in self.state["clients"]:
+            client["used"] += usage.get(client["name"], 0)
+        self.save()
+
+    def change_live(self, tunnel, active, added, removed):
+        """Add and remove users in the running Xray without a restart."""
+        inbounds = core.user_inbounds(tunnel, [c for c in active if c["name"] in added])
+        if removed:
+            for inbound in inbounds:
+                output = self.api("rmu", "-tag=" + inbound["tag"],
+                                  *["user-" + name for name in sorted(removed)])
+                if not re.search(r"Removed %d user" % len(removed), output):
+                    return False
+        if added:
+            path = os.path.join(self.data, "add-users.json")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump({"inbounds": inbounds}, handle)
+                output = self.api("adu", path)
+            finally:
+                os.unlink(path)
+            if not re.search(r"Added %d user" % (len(added) * len(inbounds)), output):
+                return False
+        return True
+
+    def sync(self, clients):
+        """Make the running Xray serve exactly the active ones of `clients`."""
+        tunnel = self.state["tunnel"]
+        active = core.active_clients(clients)
+        names = {c["name"] for c in active}
+        applied = self.state["applied"]
+        if tunnel and (applied is None or names != set(applied)):
+            live = False
+            if applied is not None and self.service_active():
+                self.write_config(tunnel, active)
+                live = self.change_live(
+                    tunnel, active, names - set(applied), set(applied) - names)
+            if not live:
+                self.state["applied"] = None
+                self.save()  # if the restart fails, the next tick starts from scratch
+                self.apply_local(tunnel, active)
+            self.state["applied"] = sorted(names)
+        self.state["clients"] = clients
+        self.save()
+
+    def tick(self):
+        """Count traffic and cut off customers whose time or quota ran out."""
+        with self.lock:
+            if self.job["running"] or not self.state["tunnel"]:
+                return
+            self.collect_usage()
+            self.sync(self.state["clients"])
+
+    def watch(self, seconds=60):
+        def body():
+            while True:
+                time.sleep(seconds)
+                try:
+                    self.tick()
+                except Exception as error:
+                    print("watch failed:", repr(error), flush=True)
+
+        threading.Thread(target=body, daemon=True).start()
+
+    def probe(self, path="main"):
         """Request a tiny page through the whole tunnel; returns milliseconds."""
         with self.lock:
             tunnel = self.state["tunnel"]
         if not tunnel:
             raise UserError("هنوز تونلی ساخته نشده.")
-        p = tunnel["probe"]
-        proxy = "http://%s:%s@127.0.0.1:%d" % (p["user"], p["pass"], p["port"])
+        p, port = tunnel["probe"], tunnel["probe"]["port"]
+        if path == "game":
+            if not tunnel.get("game"):
+                raise UserError("مسیر گیم فعال نیست.")
+            port = tunnel["game"]["probe_port"]
+        proxy = "http://%s:%s@127.0.0.1:%d" % (p["user"], p["pass"], port)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({"https": proxy}))
         start = time.monotonic()
         try:
@@ -171,24 +283,40 @@ class Manager:
         if self.job["running"]:
             raise UserError("یک عملیات در حال اجراست؛ کمی صبر کن.")
 
-    def _set_clients(self, clients):
-        if self.state["tunnel"]:
-            self.apply_local(self.state["tunnel"], clients)
-        self.state["clients"] = clients
-        self.save()
-
-    def add_client(self, name):
+    def add_client(self, name, days="", quota_gb=""):
         with self.lock:
             self._idle()
-            client = core.new_client(name)
-            if any(c["name"] == client["name"] for c in self.state["clients"]):
+            client = core.new_client(name, days, quota_gb)
+            # Xray compares user emails without case.
+            if any(c["name"].lower() == client["name"].lower() for c in self.state["clients"]):
                 raise UserError("این نام قبلاً ثبت شده.")
-            self._set_clients(self.state["clients"] + [client])
+            self.sync(self.state["clients"] + [client])
+
+    def update_client(self, form):
+        """Renew, change quota, reset usage, or pause. Links stay the same."""
+        with self.lock:
+            self._idle()
+            self.collect_usage()
+            clients = [dict(c) for c in self.state["clients"]]
+            client = next((c for c in clients if c["name"] == form.get("name")), None)
+            if not client:
+                raise UserError("این مشتری پیدا نشد.")
+            if "days" in form:
+                days = core.check_days(form["days"])
+                client["expires"] = int(time.time()) + days * 86400 if days else 0
+            if "quota_gb" in form:
+                client["quota"] = core.check_quota(form["quota_gb"])
+            if form.get("reset") is True:
+                client["used"] = 0
+            if isinstance(form.get("enabled"), bool):
+                client["enabled"] = form["enabled"]
+            self.sync(clients)
 
     def remove_client(self, name):
         with self.lock:
             self._idle()
-            self._set_clients([c for c in self.state["clients"] if c["name"] != name])
+            self.collect_usage()
+            self.sync([c for c in self.state["clients"] if c["name"] != name])
 
     # ---- jobs --------------------------------------------------------------
     def log(self, text):
@@ -237,7 +365,13 @@ class Manager:
             "port": core.check_port(form.get("port")),
             "sni": core.check_domain(form.get("sni")),
             "tag": core.check_tag(form.get("xray")),
+            "game": None,
         }
+        if form.get("game"):
+            options["game"] = {
+                "port": core.check_port(form.get("game_port")),
+                "exit_port": core.check_port(form.get("game_exit_port")),
+            }
         if ":" in options["iran_host"]:
             raise UserError("برای سرور ایران IPv4 یا دامنه بده؛ ورودی فقط روی IPv4 است.")
         self.start(self.deploy, self.connect(form), options)
@@ -254,10 +388,29 @@ class Manager:
             os.chmod(temp, 0o755 if name == "xray" else 0o644)
             os.replace(temp, os.path.join(self.app, name))
 
+    def make_cert(self, name):
+        output = self.run(os.path.join(self.app, "xray"), "tls", "cert", "-domain=" + name,
+                          "-name=" + name, "-org=" + name, "-expire=87600h")
+        try:
+            made = json.loads(output.stdout.decode("utf-8", "replace"))
+            cert = {"certificate": made["certificate"], "key": made["key"]}
+            core.cert_pin(cert["certificate"])
+            return cert
+        except (ValueError, KeyError, TypeError):
+            raise UserError("ساخت گواهی مسیر گیم ناموفق بود.")
+
+    @staticmethod
+    def free_local_port():
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            return free.getsockname()[1]
+
     def deploy(self, connection, options):
         self.log("بررسی پورت و دامنه روی سرور ایران")
         self.check_unit_is_ours()
         self.check_port_free(options["port"])
+        if options["game"]:
+            self.check_port_free(options["game"]["port"], socket.SOCK_DGRAM)
         if not self.check_sni(options["sni"]):
             self.log("هشدار: این دامنه HTTP/2 ندارد؛ دامنهٔ دیگری بهتر است.")
         local_asset = core.asset_for(os.uname().machine)
@@ -286,26 +439,34 @@ class Manager:
             self.log("ساخت کلید و کانفیگ سرور ایران")
             keys = self.run(os.path.join(self.app, "xray"), "x25519")
             private, public = core.parse_x25519(keys.stdout.decode("utf-8", "replace"))
-            with socket.socket() as free:
-                free.bind(("127.0.0.1", 0))
-                probe_port = free.getsockname()[1]
             with self.lock:
                 old = self.state["tunnel"]
                 clients = self.state["clients"] or [core.new_client("user1")]
             tunnel = core.new_tunnel(options["iran_host"], options["port"], options["sni"],
-                                     private, public, probe_port)
+                                     private, public, self.free_local_port())
             if old:  # keep existing user links working after a redeploy
                 for field in ("private_key", "public_key", "short_id"):
                     tunnel[field] = old[field]
-            self.apply_local(tunnel, clients)
+            if options["game"]:
+                old_cert = self.state.get("game_cert")
+                entry_cert = old_cert or self.make_cert(options["sni"])
+                tunnel["game"] = core.new_game(
+                    options["game"]["port"], connection.host, options["game"]["exit_port"],
+                    entry_cert, self.make_cert(options["sni"]), self.free_local_port())
+                # Kept apart from the tunnel so customers' pinned links survive.
+                self.state["game_cert"] = entry_cert
             with self.lock:
-                self.state.update(tunnel=tunnel, clients=clients, exit=None)
+                active = core.active_clients(clients)
+                self.apply_local(tunnel, active)
+                self.state.update(tunnel=tunnel, clients=clients, exit=None,
+                                  applied=sorted(c["name"] for c in active))
                 self.save()
 
             self.log("نصب سرویس روی سرور خارج")
             encode = lambda text: base64.b64encode(text.encode()).decode()
             ssh.script(
                 remote.INSTALL.replace("@ASSET@", exit_asset)
+                .replace("@GAME_PORT@", str((options["game"] or {}).get("exit_port", 0)))
                 .replace("@CONFIG@", encode(json.dumps(core.exit_config(tunnel))))
                 .replace("@UNIT@", encode(
                     core.unit_file("XTunnel exit (foreign side)", remote.EXIT_DIR))),
@@ -318,12 +479,23 @@ class Manager:
         for attempt in range(6):
             try:
                 self.log("تونل وصل است؛ زمان پاسخ %d میلی‌ثانیه" % self.probe())
-                return
+                break
             except UserError:
                 time.sleep(4)
-        raise UserError(
-            "هر دو سرویس نصب شدند ولی ترافیک رد نشد. باز بودن پورت %d/TCP را در فایروال سرور "
-            "ایران و پنل دیتاسنتر بررسی کن؛ پنل به فایروال دست نمی‌زند." % options["port"])
+        else:
+            raise UserError(
+                "هر دو سرویس نصب شدند ولی ترافیک رد نشد. باز بودن پورت %d/TCP را در فایروال سرور "
+                "ایران و پنل دیتاسنتر بررسی کن؛ پنل به فایروال دست نمی‌زند." % options["port"])
+        if options["game"]:
+            try:
+                self.log("مسیر گیم بین دو سرور وصل است؛ زمان پاسخ %d میلی‌ثانیه"
+                         % self.probe("game"))
+            except UserError:
+                self.log("هشدار: مسیر گیم وصل نشد. پورت %d/UDP را در فایروال سرور خارج باز کن؛ "
+                         "اگر باز است، شاید UDP در مسیر بسته باشد. مسیر اصلی کار می‌کند."
+                         % options["game"]["exit_port"])
+            self.log("پورت %d/UDP سرور ایران هم باید برای مشتری‌ها باز باشد."
+                     % options["game"]["port"])
 
     def remove(self, connection):
         with self.lock:
@@ -333,6 +505,8 @@ class Manager:
         with connection as ssh:
             self.log("حذف سرویس از سرور خارج")
             ssh.script(remote.REMOVE)
+        with self.lock:
+            self.collect_usage()
         self.log("حذف سرویس تونل از سرور ایران")
         unit = self.check_unit_is_ours()
         if os.path.exists(unit):
@@ -344,6 +518,6 @@ class Manager:
             if os.path.exists(path):
                 os.unlink(path)
         with self.lock:
-            self.state.update(tunnel=None, exit=None)
+            self.state.update(tunnel=None, exit=None, applied=None)
             self.save()
         self.log("تونل حذف شد؛ فهرست کاربران نگه داشته شد.")

@@ -57,6 +57,12 @@ if command -v unzip >/dev/null; then
 else
   python3 -m zipfile -e "$D/dl/@ASSET@" "$D/new"
 fi
+if [ '@GAME_PORT@' != 0 ] && command -v ss >/dev/null; then
+  pid=$(systemctl show -p MainPID --value xtunnel-exit.service 2>/dev/null || echo 0)
+  if ss -H -lunp 'sport = :@GAME_PORT@' | grep -v "pid=${pid:-0}," | grep -q .; then
+    rm -rf "$D/new"; fail udp_port
+  fi
+fi
 id xtunnel >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin xtunnel
 chmod 755 "$D/new/xray"; chmod 644 "$D/new/geoip.dat"
 (umask 077; printf %s '@CONFIG@' | base64 -d > "$D/new/config.json")
@@ -102,6 +108,7 @@ ERRORS = {
     "unzip": "روی سرور خارج unzip یا python3 لازم است.",
     "download": "دانلود Xray روی سرور خارج ناموفق بود.",
     "checksum": "هش فایل Xray درست نبود؛ نصب متوقف شد.",
+    "udp_port": "پورت UDP گیم روی سرور خارج در حال استفاده است؛ پورت دیگری بده.",
     "config": "Xray کانفیگ سرور خارج را نپذیرفت.",
     "start": "سرویس سرور خارج اجرا نشد؛ نسخهٔ قبلی در صورت وجود برگشت.",
 }
