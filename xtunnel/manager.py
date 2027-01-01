@@ -79,6 +79,25 @@ class Manager:
         except (OSError, subprocess.TimeoutExpired):
             return False
 
+    @staticmethod
+    def memory_bytes():
+        try:
+            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        except (AttributeError, OSError, ValueError):
+            return 0
+
+    def has_bbr(self):
+        """Offer BBR to our own sockets; the system default is not changed."""
+        try:
+            self.run("/sbin/modprobe", "-q", "tcp_bbr")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            with open("/proc/sys/net/ipv4/tcp_available_congestion_control") as handle:
+                return "bbr" in handle.read().split()
+        except OSError:
+            return False
+
     def check_unit_is_ours(self):
         path = os.path.join(self.unit_dir, UNIT)
         if os.path.exists(path):
@@ -155,7 +174,8 @@ class Manager:
         self.collect_usage()  # a restart zeroes Xray's counters
         had_old = self.write_config(tunnel, clients)
         with open(unit_path, "w", encoding="utf-8") as handle:
-            handle.write(core.unit_file("XTunnel entry (Iran side)", self.app, "xtunnel"))
+            handle.write(core.unit_file(
+                "XTunnel entry (Iran side)", self.app, "xtunnel", self.memory_bytes()))
         self.run("systemctl", "daemon-reload")
         self.run("systemctl", "enable", UNIT)
         self.run("systemctl", "restart", UNIT)
@@ -174,8 +194,8 @@ class Manager:
         """Call the running Xray; returns its output, or "" if it did not answer."""
         try:
             result = subprocess.run(
-                [os.path.join(self.app, "xray"), "api", command, API, *args],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+                [os.path.join(self.app, "xray"), "api", command, API, "-timeout=15", *args],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=40)
         except (OSError, subprocess.TimeoutExpired):
             return ""
         return result.stdout.decode("utf-8", "replace") if result.returncode == 0 else ""
@@ -416,7 +436,9 @@ class Manager:
         local_asset = core.asset_for(os.uname().machine)
         with connection as ssh:
             self.log("اتصال به سرور خارج")
-            exit_asset = core.asset_for(ssh.script(remote.PREFLIGHT).get("ARCH", ""))
+            facts = ssh.script(remote.PREFLIGHT)
+            exit_asset = core.asset_for(facts.get("ARCH", ""))
+            exit_memory = int(facts["MEM"]) * 1024 if facts.get("MEM", "").isdigit() else 0
             self.log("دانلود Xray %s روی سرور خارج و بررسی هش" % options["tag"])
             assets = sorted({local_asset, exit_asset})
             info = ssh.script(remote.DOWNLOAD.replace("@TAG@", options["tag"])
@@ -444,6 +466,9 @@ class Manager:
                 clients = self.state["clients"] or [core.new_client("user1")]
             tunnel = core.new_tunnel(options["iran_host"], options["port"], options["sni"],
                                      private, public, self.free_local_port())
+            tunnel["bbr"] = {"iran": self.has_bbr(), "exit": facts.get("BBR") == "1"}
+            if not all(tunnel["bbr"].values()):
+                self.log("BBR روی هر دو سرور در دسترس نیست؛ تونل بدون آن هم کار می‌کند.")
             if old:  # keep existing user links working after a redeploy
                 for field in ("private_key", "public_key", "short_id"):
                     tunnel[field] = old[field]
@@ -469,7 +494,8 @@ class Manager:
                 .replace("@GAME_PORT@", str((options["game"] or {}).get("exit_port", 0)))
                 .replace("@CONFIG@", encode(json.dumps(core.exit_config(tunnel))))
                 .replace("@UNIT@", encode(
-                    core.unit_file("XTunnel exit (foreign side)", remote.EXIT_DIR))),
+                    core.unit_file(
+                    "XTunnel exit (foreign side)", remote.EXIT_DIR, memory_bytes=exit_memory))),
                 timeout=180)
             with self.lock:
                 self.state["exit"] = {"host": connection.host, "xray": options["tag"]}

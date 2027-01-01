@@ -32,6 +32,10 @@ PREFLIGHT = _GUARD + r"""
 command -v curl >/dev/null || fail curl
 command -v unzip >/dev/null || command -v python3 >/dev/null || fail unzip
 echo "XT_ARCH=$(uname -m)"
+echo "XT_MEM=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+# Loading the module only offers BBR; the system default stays as it is.
+/sbin/modprobe -q tcp_bbr 2>/dev/null || true
+if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then echo XT_BBR=1; fi
 """
 
 DOWNLOAD = _GUARD + r"""

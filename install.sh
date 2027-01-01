@@ -42,12 +42,13 @@ cat > "$UNIT" <<EOF
 [Unit]
 Description=XTunnel panel (loopback only)
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 WorkingDirectory=$APP
 ExecStart=$(command -v python3) -m xtunnel serve --port $PORT
 Environment=PYTHONDONTWRITEBYTECODE=1
-Restart=on-failure
+Restart=always
 RestartSec=3
 UMask=0077
 PrivateTmp=true

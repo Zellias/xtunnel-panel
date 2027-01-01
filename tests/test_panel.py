@@ -82,7 +82,9 @@ class GameTests(unittest.TestCase):
     def test_both_legs_agree(self):
         tunnel = game_tunnel()
         iran, out = core.iran_config(tunnel, [core.new_client("ali")]), core.exit_config(tunnel)
-        dial = next(o for o in iran["outbounds"] if o["tag"] == "game-out")
+        lanes = [o for o in iran["outbounds"] if o["tag"].startswith("game-out-")]
+        self.assertEqual(len(lanes), core.GAME_LANES)
+        dial = lanes[0]
         listen = out["inbounds"][0]
         self.assertEqual(dial["settings"]["port"], listen["port"])
         self.assertEqual(dial["streamSettings"]["hysteriaSettings"]["auth"],
@@ -100,6 +102,24 @@ class GameTests(unittest.TestCase):
         link = core.game_link(game_tunnel(), core.new_client("ali"))
         self.assertTrue(link.startswith("hysteria2://"))
         self.assertIn("pinSHA256=" + core.cert_pin(CERT["certificate"]), link)
+
+
+class LoadSettingsTests(unittest.TestCase):
+    def test_bbr_only_where_available(self):
+        tunnel = dict(game_tunnel(), bbr={"iran": True, "exit": False})
+        entry = core.iran_config(tunnel, [])["inbounds"][0]["streamSettings"]["sockopt"]
+        links = [o for o in core.exit_config(tunnel)["outbounds"] if o["protocol"] == "vless"]
+        self.assertEqual(entry["tcpCongestion"], "bbr")
+        self.assertEqual(len(links), core.LINKS)
+        for link in links:
+            self.assertNotIn("tcpCongestion", link["streamSettings"]["sockopt"])
+
+    def test_unit_limits(self):
+        unit = core.unit_file("x", "/opt/x", "xtunnel", 1024 ** 3)
+        for line in ("GOMEMLIMIT=614MiB", "LimitNOFILE=524288", "Restart=always",
+                     "StartLimitIntervalSec=0", "RuntimeDirectory=xtunnel"):
+            self.assertIn(line, unit)
+        self.assertNotIn("GOMEMLIMIT", core.unit_file("x", "/opt/x"))
 
 
 class CustomerTests(unittest.TestCase):

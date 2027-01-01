@@ -151,9 +151,19 @@ function renderClients(clients) {
     if (client.game_link) row.append(copyButton("کپی کانفیگ گیم", client.game_link));
     row.append(toggle, remove);
     item.append(title, usage, row, editor(client));
+    item.dataset.name = client.name.toLowerCase();
     return item;
   }));
+  $("search").hidden = clients.length < 8;
+  if ($("search").hidden) $("search").value = "";
+  filterClients();
 }
+
+function filterClients() {
+  const wanted = $("search").value.trim().toLowerCase();
+  for (const item of $("clients").children) item.hidden = !item.dataset.name.includes(wanted);
+}
+$("search").oninput = filterClients;
 
 let shownClients = "";
 function render(state, force) {

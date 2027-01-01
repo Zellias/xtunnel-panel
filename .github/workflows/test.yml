@@ -1,0 +1,35 @@
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests
+      - name: Prepare SSH to this machine
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq openssh-server openssh-client unzip
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/key"
+          sudo install -d -m 700 /root/.ssh
+          sudo tee -a /root/.ssh/authorized_keys < "$RUNNER_TEMP/key.pub" > /dev/null
+          sudo systemctl start ssh
+      - name: Deploy and load test with real Xray
+        run: |
+          ulimit -n 65536 || true
+          sudo --preserve-env=GITHUB_STEP_SUMMARY sh -c "ulimit -n 65536; python3 tests/e2e.py '$RUNNER_TEMP/key'"
+      - name: Service logs
+        if: failure()
+        run: |
+          for unit in xtunnel-panel xtunnel-xray xtunnel-exit; do
+            sudo journalctl -u "$unit" -n 60 --no-pager || true
+          done

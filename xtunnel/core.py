@@ -19,6 +19,12 @@ ASSETS = {
 }
 
 GB = 1024 ** 3
+# Every reverse link keeps at least one TCP connection and adds one every two
+# seconds while its connections average more than 16 streams. Several links mean
+# a lost packet stalls fewer users and a rush of users is absorbed faster.
+LINKS = 6
+# All game traffic of one outbound shares one QUIC connection, so spread it.
+GAME_LANES = 4
 API_SOCKET = "/run/xtunnel/api.sock"
 
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -176,7 +182,7 @@ def new_game(port, exit_host, exit_port, entry_cert, exit_cert, probe_port):
     }
 
 
-def new_tunnel(iran_host, port, sni, private, public, probe_port, links=2):
+def new_tunnel(iran_host, port, sni, private, public, probe_port, links=LINKS):
     return {
         "iran_host": iran_host,
         "port": port,
@@ -193,11 +199,30 @@ def new_tunnel(iran_host, port, sni, private, public, probe_port, links=2):
     }
 
 
+def _sockopt(tunnel, side):
+    """Drop dead connections in about 30 s; use BBR where the kernel has it."""
+    options = {"tcpKeepAliveIdle": 20, "tcpKeepAliveInterval": 10, "tcpUserTimeout": 30000}
+    if (tunnel.get("bbr") or {}).get(side):
+        options["tcpCongestion"] = "bbr"
+    return options
+
+
+def _policy(**extra):
+    # Xray's default buffer is 512 KB on x86 but only 4 KB on arm64.
+    return {"levels": {"0": dict(extra, bufferSize=256)}}
+
+
 def _hysteria_stream(tls, auth="", obfs=""):
     settings = {"version": 2}
     if auth:
         settings["auth"] = auth
-    mask = {"quicParams": {"congestion": "bbr"}}
+    mask = {"quicParams": {
+        "congestion": "bbr",
+        "keepAlivePeriod": 5,
+        "maxIdleTimeout": 20,
+        "maxIncomingStreams": 8192,
+        "maxConnectionReceiveWindow": 64 * 1024 ** 2,
+    }}
     if obfs:
         mask["udp"] = [{"type": "salamander", "settings": {"password": obfs}}]
     return {
@@ -222,6 +247,7 @@ def user_inbounds(tunnel, clients, accounts=()):
                 "protocol": "vless",
                 "settings": {"decryption": "none", "clients": accounts},
                 "streamSettings": {
+                    "sockopt": _sockopt(tunnel, "iran"),
                     "security": "reality",
                     "realitySettings": {
                         "target": tunnel["sni"] + ":443",
@@ -258,6 +284,7 @@ def iran_config(tunnel, clients):
     # First outbound is the default, so unmatched traffic is dropped.
     outbounds = [{"tag": "block", "protocol": "blackhole"}]
     rules = [{"type": "field", "inboundTag": ["entry", "probe"], "outboundTag": "reverse-out"}]
+    balancers = []
 
     def add_probe(tag, port):
         probe = tunnel["probe"]
@@ -276,27 +303,31 @@ def iran_config(tunnel, clients):
         inbounds[1]["settings"]["clients"].append(
             {"auth": secrets.token_hex(24), "email": "nobody"})
         add_probe("probe-game", game["probe_port"])
-        outbounds.append({
-            "tag": "game-out",
-            "protocol": "hysteria",
-            "settings": {"version": 2, "address": game["exit_host"], "port": game["exit_port"]},
-            "streamSettings": _hysteria_stream(
-                {"serverName": tunnel["sni"],
-                 "pinnedPeerCertSha256": cert_pin(game["exit_cert"]["certificate"])},
-                game["exit_auth"], game["obfs"]),
-        })
+        for lane in range(GAME_LANES):
+            outbounds.append({
+                "tag": "game-out-%d" % lane,
+                "protocol": "hysteria",
+                "settings": {"version": 2, "address": game["exit_host"],
+                             "port": game["exit_port"]},
+                "streamSettings": _hysteria_stream(
+                    {"serverName": tunnel["sni"],
+                     "pinnedPeerCertSha256": cert_pin(game["exit_cert"]["certificate"])},
+                    game["exit_auth"], game["obfs"]),
+            })
+        balancers.append({"tag": "game-lanes", "selector": ["game-out-"],
+                          "strategy": {"type": "random"}})
         rules.append(
-            {"type": "field", "inboundTag": ["game", "probe-game"], "outboundTag": "game-out"})
+            {"type": "field", "inboundTag": ["game", "probe-game"], "balancerTag": "game-lanes"})
     return {
         "log": {"loglevel": "warning", "access": "none"},
         "stats": {},
-        "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}}},
+        "policy": _policy(statsUserUplink=True, statsUserDownlink=True),
         # A socket inside a 0700 directory: other local users cannot reach the API.
         "api": {"tag": "api", "listen": API_SOCKET,
                 "services": ["HandlerService", "StatsService"]},
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "routing": {"rules": rules},
+        "routing": {"rules": rules, "balancers": balancers},
     }
 
 
@@ -328,6 +359,7 @@ def exit_config(tunnel):
                     "reverse": {"tag": "reverse-in"},
                 },
                 "streamSettings": {
+                    "sockopt": _sockopt(tunnel, "exit"),
                     "security": "reality",
                     "realitySettings": {
                         "serverName": tunnel["sni"],
@@ -341,6 +373,7 @@ def exit_config(tunnel):
         )
     config = {
         "log": {"loglevel": "warning", "access": "none"},
+        "policy": _policy(),
         "inbounds": [],
         "outbounds": outbounds,
         "routing": {
@@ -402,21 +435,29 @@ def game_link(tunnel, client):
         quote(client["name"] + "-game"))
 
 
-def unit_file(description, directory, runtime=""):
+def unit_file(description, directory, runtime="", memory_bytes=0):
+    extra = ""
+    if memory_bytes:
+        # Go collects garbage harder near this limit instead of meeting the OOM killer.
+        extra += "Environment=GOMEMLIMIT=%dMiB\n" % max(128, memory_bytes * 6 // 10 // 1024 ** 2)
+    if runtime:
+        extra += "RuntimeDirectory=%s\nRuntimeDirectoryMode=0700\n" % runtime
     return """# managed-by-xtunnel
 [Unit]
 Description=%s
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 User=xtunnel
 Group=xtunnel
+ExecStartPre=-+/sbin/modprobe -q tcp_bbr
 ExecStart=%s/xray run -config %s/config.json
 Environment=XRAY_LOCATION_ASSET=%s
 Restart=always
 RestartSec=3
-LimitNOFILE=65536
+LimitNOFILE=524288
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
@@ -427,5 +468,4 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 """ % (
-        description, directory, directory, directory,
-        "RuntimeDirectory=%s\nRuntimeDirectoryMode=0700\n" % runtime if runtime else "")
+        description, directory, directory, directory, extra)
